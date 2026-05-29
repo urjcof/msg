@@ -9,6 +9,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.view.WindowCompat
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -20,10 +21,14 @@ import com.example.mess.ui.login.LoginScreen
 import com.example.mess.ui.register.RegisterScreen
 import com.example.mess.ui.conversations.ConversationListScreen
 import com.example.mess.ui.chat.ChatScreen
+import com.example.mess.ui.profile.ProfileScreen
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        
         setContent {
             MessTheme {
                 Surface(
@@ -65,31 +70,36 @@ fun ChatApp(startDestination: String) {
         }
         composable("conversations") {
             ConversationListScreen(
-                onConversationClick = { conversationId, otherId, otherDisplay ->
-                    navController.navigate("chat/$conversationId/$otherId/$otherDisplay")
+                onConversationClick = { conversationId, groupName ->
+                    navController.navigate("chat/$conversationId/$groupName")
                 },
                 onLogout = {
                     navController.navigate("login") {
                         popUpTo("conversations") { inclusive = true }
                     }
+                },
+                onNavigateToProfile = {
+                    navController.navigate("profile")
                 }
             )
         }
+        composable("profile") {
+            ProfileScreen(
+                onBack = { navController.popBackStack() }
+            )
+        }
         composable(
-            route = "chat/{conversationId}/{otherUserId}/{otherDisplayName}",
+            route = "chat/{conversationId}/{groupName}",
             arguments = listOf(
                 navArgument("conversationId") { type = NavType.IntType },
-                navArgument("otherUserId") { type = NavType.IntType },
-                navArgument("otherDisplayName") { type = NavType.StringType }
+                navArgument("groupName") { type = NavType.StringType }
             )
         ) { backStackEntry ->
             val conversationId = backStackEntry.arguments?.getInt("conversationId") ?: 0
-            val otherUserId = backStackEntry.arguments?.getInt("otherUserId") ?: 0
-            val otherDisplayName = backStackEntry.arguments?.getString("otherDisplayName") ?: ""
+            val groupName = backStackEntry.arguments?.getString("groupName") ?: ""
             ChatScreen(
                 conversationId = conversationId,
-                otherUserId = otherUserId,
-                otherDisplayName = otherDisplayName,
+                groupName = groupName,
                 onBack = { navController.popBackStack() }
             )
         }

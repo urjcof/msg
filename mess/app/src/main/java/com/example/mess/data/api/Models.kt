@@ -25,10 +25,21 @@ data class User(
 
 data class Conversation(
     @SerializedName("conversation_id") val conversationId: Int,
-    @SerializedName("other_user_id") val otherUserId: Int,
-    @SerializedName("other_display") val otherDisplay: String,
+    val name: String,
+    val description: String?,
+    @SerializedName("created_by") val createdBy: Int,
     @SerializedName("last_message") val lastMessage: String?,
     @SerializedName("last_message_at") val lastMessageAt: String?
+)
+
+data class ConversationCreateRequest(
+    val name: String,
+    val description: String? = null,
+    @SerializedName("created_by") val createdBy: Int
+)
+
+data class AddUserRequest(
+    @SerializedName("user_id") val userId: Int
 )
 
 data class ConversationCreateResponse(
@@ -38,6 +49,7 @@ data class ConversationCreateResponse(
 data class Message(
     val id: Int,
     @SerializedName("sender_id") val senderId: Int,
+    @SerializedName("sender_display") val senderDisplay: String? = null,
     val content: String,
     val timestamp: String,
     val clientMsgId: String? = null
@@ -47,6 +59,7 @@ data class ChatMessage(
     @SerializedName("id") val id: Int,
     @SerializedName("conversation_id") val conversationId: Int,
     @SerializedName("sender_id") val senderId: Int,
+    @SerializedName("sender_display") val senderDisplay: String? = null,
     val content: String,
     val timestamp: String,
     @SerializedName("is_echo") val isEcho: Boolean = false,
@@ -56,7 +69,6 @@ data class ChatMessage(
 fun formatTimestamp(timestamp: String?): String {
     if (timestamp == null) return ""
     return try {
-        // Le serveur envoie maintenant avec un "Z" (ex: 2024-05-20T12:45:00.000Z)
         val instant = Instant.parse(timestamp)
         val localDateTime = LocalDateTime.ofInstant(instant, ZoneId.systemDefault())
         localDateTime.format(DateTimeFormatter.ofPattern("HH:mm"))

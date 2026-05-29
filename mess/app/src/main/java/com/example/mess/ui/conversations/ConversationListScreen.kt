@@ -9,6 +9,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -18,9 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.mess.data.api.Conversation
-import com.example.mess.data.api.RetrofitClient
-import com.example.mess.data.api.formatTimestamp
+import com.example.mess.data.api.*
 import com.example.mess.data.prefs.PreferencesManager
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -28,41 +29,36 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConversationListScreen(
-    onConversationClick: (Int, Int, String) -> Unit,
-    onLogout: () -> Unit
+    onConversationClick: (Int, String) -> Unit,
+    onLogout: () -> Unit,
+    onNavigateToProfile: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { PreferencesManager(context) }
     val currentUserId = remember { prefs.getUserId() }
-    //val currentDisplayName = remember { prefs.getDisplayName() ?: "Mon compte" }
+    val currentDisplayName = remember { prefs.getDisplayName() ?: "Mon compte" }
 
     var conversations by remember { mutableStateOf<List<Conversation>>(emptyList()) }
-    var showAddDialog by remember { mutableStateOf(false) }
-    var searchUsername by remember { mutableStateOf("") }
-    var isSearching by remember { mutableStateOf(false) }
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
+    var showJoinGroupDialog by remember { mutableStateOf(false) }
+    var groupName by remember { mutableStateOf("") }
+    var joinId by remember { mutableStateOf("") }
+    var isProcessing by remember { mutableStateOf(false) }
     var isInitialLoading by remember { mutableStateOf(true) }
 
-    // Fonction de chargement
     suspend fun loadConversations() {
         try {
-            Log.d("ConversationList", "Fetching conversations for user: $currentUserId")
             val list = RetrofitClient.instance.getConversations(currentUserId)
             conversations = list
         } catch (e: Exception) {
-            Log.e("ConversationList", "Error loading conversations", e)
+            Log.e("ConversationList", "Error", e)
         } finally {
             isInitialLoading = false
         }
     }
 
-    // Rafraîchissement automatique
     LaunchedEffect(Unit) {
-        if (currentUserId == -1) {
-            Toast.makeText(context, "Erreur d'authentification", Toast.LENGTH_SHORT).show()
-            onLogout()
-            return@LaunchedEffect
-        }
         while(true) {
             loadConversations()
             delay(3000)
@@ -70,15 +66,22 @@ fun ConversationListScreen(
     }
 
     Scaffold(
-        //affiche du header au niveau de message quoi
         topBar = {
             TopAppBar(
                 title = {
                     Column {
-                        Text("Messages")
+                        Text("Mes Discussions")
+                        Text(
+                            text = "Connecté : $currentDisplayName",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
                     }
                 },
                 actions = {
+                    IconButton(onClick = onNavigateToProfile) {
+                        Icon(Icons.Default.Person, contentDescription = "Profil")
+                    }
                     IconButton(onClick = {
                         prefs.clear()
                         onLogout()
@@ -89,8 +92,20 @@ fun ConversationListScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { showAddDialog = true }) {
-                Icon(Icons.Default.Add, contentDescription = "New Chat")
+            Column(horizontalAlignment = Alignment.End) {
+                // Bouton Rejoindre
+                SmallFloatingActionButton(
+                    onClick = { showJoinGroupDialog = true },
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                ) {
+                    Icon(Icons.Default.Link, contentDescription = "Rejoindre par ID")
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                // Bouton Créer
+                FloatingActionButton(onClick = { showCreateGroupDialog = true }) {
+                    Icon(Icons.Default.GroupAdd, contentDescription = "Nouveau Groupe")
+                }
             }
         }
     ) { padding ->
@@ -98,80 +113,106 @@ fun ConversationListScreen(
             if (isInitialLoading && conversations.isEmpty()) {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             } else if (conversations.isEmpty()) {
-                Text(
-                    text = "Aucune conversation", 
-                    modifier = Modifier.align(Alignment.Center),
-                    color = Color.Gray
-                )
+                Text("Aucune discussion", modifier = Modifier.align(Alignment.Center), color = Color.Gray)
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     items(conversations) { conv ->
                         ConversationItem(conv) {
-                            onConversationClick(conv.conversationId, conv.otherUserId, conv.otherDisplay)
+                            onConversationClick(conv.conversationId, conv.name)
                         }
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 16.dp), 
-                            thickness = 0.5.dp, 
-                            color = Color.LightGray
-                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
                     }
                 }
             }
         }
 
-        if (showAddDialog) {
+        // Dialogue Création
+        if (showCreateGroupDialog) {
             AlertDialog(
-                onDismissRequest = { 
-                    showAddDialog = false
-                    searchUsername = ""
-                },
-                title = { Text("Nouvelle conversation") },
+                onDismissRequest = { showCreateGroupDialog = false },
+                title = { Text("Créer un groupe") },
                 text = {
-                    Column {
-                        Text("Entrez le nom d'utilisateur exact :")
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = searchUsername,
-                            onValueChange = { searchUsername = it },
-                            label = { Text("Nom d'utilisateur") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                    OutlinedTextField(
+                        value = groupName,
+                        onValueChange = { groupName = it },
+                        label = { Text("Nom du groupe") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 },
                 confirmButton = {
                     Button(
                         onClick = {
                             scope.launch {
-                                isSearching = true
+                                isProcessing = true
                                 try {
-                                    val allUsers = RetrofitClient.instance.getUsers()
-                                    val targetUser = allUsers.find { it.username == searchUsername.trim() }
-                                    if (targetUser != null) {
-                                        if (targetUser.id == currentUserId) {
-                                            Toast.makeText(context, "C'est vous !", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            val res = RetrofitClient.instance.createConversation(currentUserId, targetUser.id)
-                                            showAddDialog = false
-                                            onConversationClick(res.conversationId, targetUser.id, targetUser.displayName)
-                                        }
-                                    } else {
-                                        Toast.makeText(context, "Utilisateur introuvable", Toast.LENGTH_SHORT).show()
-                                    }
+                                    val res = RetrofitClient.instance.createConversation(
+                                        ConversationCreateRequest(name = groupName, createdBy = currentUserId)
+                                    )
+                                    showCreateGroupDialog = false
+                                    onConversationClick(res.conversationId, groupName)
+                                    groupName = ""
                                 } catch (e: Exception) {
-                                    Toast.makeText(context, "Erreur de recherche", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Erreur de création", Toast.LENGTH_SHORT).show()
                                 } finally {
-                                    isSearching = false
+                                    isProcessing = false
                                 }
                             }
                         },
-                        enabled = !isSearching && searchUsername.isNotBlank()
+                        enabled = !isProcessing && groupName.isNotBlank()
                     ) {
-                        Text("Démarrer")
+                        Text("Créer")
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { showAddDialog = false }) { Text("Annuler") }
+                    TextButton(onClick = { showCreateGroupDialog = false }) { Text("Annuler") }
+                }
+            )
+        }
+
+        // Dialogue Rejoindre
+        if (showJoinGroupDialog) {
+            AlertDialog(
+                onDismissRequest = { showJoinGroupDialog = false },
+                title = { Text("Rejoindre un groupe") },
+                text = {
+                    OutlinedTextField(
+                        value = joinId,
+                        onValueChange = { if (it.all { char -> char.isDigit() }) joinId = it },
+                        label = { Text("ID de la discussion") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val id = joinId.toIntOrNull()
+                            if (id != null) {
+                                scope.launch {
+                                    isProcessing = true
+                                    try {
+                                        RetrofitClient.instance.addUserToConversation(id, AddUserRequest(currentUserId))
+                                        showJoinGroupDialog = false
+                                        joinId = ""
+                                        // On rafraîchit la liste pour voir le groupe
+                                        loadConversations()
+                                        Toast.makeText(context, "Discussion rejointe !", Toast.LENGTH_SHORT).show()
+                                    } catch (e: Exception) {
+                                        Toast.makeText(context, "ID invalide ou déjà membre", Toast.LENGTH_SHORT).show()
+                                    } finally {
+                                        isProcessing = false
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !isProcessing && joinId.isNotBlank()
+                    ) {
+                        Text("Rejoindre")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showJoinGroupDialog = false }) { Text("Annuler") }
                 }
             )
         }
@@ -181,27 +222,20 @@ fun ConversationListScreen(
 @Composable
 fun ConversationItem(conversation: Conversation, onClick: () -> Unit) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(16.dp),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(16.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(text = conversation.otherDisplay, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(text = conversation.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text(
                     text = formatTimestamp(conversation.lastMessageAt),
-                    fontSize = 12.sp,
-                    color = Color.Gray
+                    fontSize = 12.sp, color = Color.Gray
                 )
             }
-            Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = conversation.lastMessage ?: "Commencer la discussion",
-                maxLines = 1,
-                fontSize = 14.sp,
-                color = Color.DarkGray
+                text = conversation.lastMessage ?: "Pas de message",
+                maxLines = 1, fontSize = 14.sp, color = Color.DarkGray
             )
         }
     }

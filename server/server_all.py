@@ -1,9 +1,9 @@
-# server_all.py — avec gestion des conversations (style WhatsApp)
+# server_all.py — Gestion des conversations de groupe (Style WhatsApp / Discord)
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from datetime import datetime, timezone
 import json
 
@@ -19,7 +19,7 @@ DB_PASSWORD = ""
 DB_HOST     = "127.0.0.1"
 DB_PORT     = "3306"
 DB_NAME     = "chat_app"
-HOST = "172.168.200.59"
+HOST = "192.168.1.225"
 PORT = 8000
 
 
@@ -34,19 +34,26 @@ Base = declarative_base()
 
 def utc_iso(dt: datetime) -> str:
     """
-    Convertit un datetime (naïf ou aware) en chaîne ISO 8601 UTC terminée par "Z".
-    Garantit que le client JS interprète correctement l'heure (new Date("...Z")).
-    Sans ce "Z", le navigateur traite la chaîne comme heure locale → décalage de +2h.
+    Convertit un datetime en chaîne ISO 8601 UTC terminée par "Z".
+    Garantit que le client interprète correctement l'heure sans décalage de +2h.
     """
     if dt.tzinfo is None:
-        # datetime naïf stocké par SQLAlchemy sans tz → on le considère UTC
         dt = dt.replace(tzinfo=timezone.utc)
     else:
         dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"   # millisecondes + "Z"
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 # Modèles SQLAlchemy
+
+class UserConversation(Base):
+    """ Table de liaison entre les Utilisateurs et les Conversations (Groupes) """
+    __tablename__ = "user_conversations"
+
+    id              = Column(Integer, primary_key=True, index=True)
+    user_id         = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
+    joined_at       = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class User(Base):
@@ -61,27 +68,26 @@ class User(Base):
 
 class Conversation(Base):
     """
-    Une conversation entre exactement deux utilisateurs.
-    user1_id < user2_id (convention pour éviter les doublons).
+    Une conversation représente un groupe / salon contenant plusieurs utilisateurs.
     """
     __tablename__ = "conversations"
 
     id              = Column(Integer, primary_key=True, index=True)
-    user1_id        = Column(Integer, ForeignKey("users.id"), nullable=False)
-    user2_id        = Column(Integer, ForeignKey("users.id"), nullable=False)
+    name            = Column(String(150), nullable=False)
+    description     = Column(String(255), nullable=True)
+    created_by      = Column(Integer, ForeignKey("users.id"), nullable=False)
     created_at      = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     last_message_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
-    user1    = relationship("User", foreign_keys=[user1_id])
-    user2    = relationship("User", foreign_keys=[user2_id])
-    messages = relationship("Message", back_populates="conversation", order_by="Message.timestamp")
+    creator  = relationship("User", foreign_keys=[created_by])
+    messages = relationship("Message", back_populates="conversation", order_by="Message.timestamp", cascade="all, delete-orphan")
 
 
 class Message(Base):
     __tablename__ = "messages"
 
     id              = Column(Integer, primary_key=True, index=True)
-    conversation_id = Column(Integer, ForeignKey("conversations.id"), nullable=False)
+    conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
     sender_id       = Column(Integer, ForeignKey("users.id"), nullable=False)
     content         = Column(Text, nullable=False)
     timestamp       = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
@@ -96,7 +102,7 @@ def init_db():
 
 # App FastAPI
 
-app = FastAPI(title="Chat App", version="2.1.0")
+app = FastAPI(title="Chat App - Group Edition", version="3.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -119,43 +125,38 @@ def get_db():
         db.close()
 
 
-# Helpers conversation
-
-def get_or_create_conversation(db: Session, user_a: int, user_b: int) -> Conversation:
-    u1, u2 = min(user_a, user_b), max(user_a, user_b)
-    conv = db.query(Conversation).filter(
-        Conversation.user1_id == u1,
-        Conversation.user2_id == u2,
-    ).first()
-    if not conv:
-        conv = Conversation(user1_id=u1, user2_id=u2)
-        db.add(conv)
-        db.commit()
-        db.refresh(conv)
-    return conv
+# WebSocket — Stockage des connexions par conversation_id
+# Structure: { conversation_id: { user_id: WebSocket } }
+active_connections: Dict[int, Dict[int, WebSocket]] = {}
 
 
-# WebSocket — connexions actives
-
-active_connections: Dict[int, WebSocket] = {}
-
-
-async def connect_ws(websocket: WebSocket, user_id: int):
+async def connect_ws(websocket: WebSocket, conversation_id: int, user_id: int):
     await websocket.accept()
-    active_connections[user_id] = websocket
+    if conversation_id not in active_connections:
+        active_connections[conversation_id] = {}
+    active_connections[conversation_id][user_id] = websocket
 
 
-def disconnect_ws(user_id: int):
-    active_connections.pop(user_id, None)
+def disconnect_ws(conversation_id: int, user_id: int):
+    if conversation_id in active_connections:
+        active_connections[conversation_id].pop(user_id, None)
+        if not active_connections[conversation_id]:
+            active_connections.pop(conversation_id, None)
 
 
-async def send_to(user_id: int, payload: dict):
-    ws = active_connections.get(user_id)
-    if ws:
-        try:
-            await ws.send_text(json.dumps(payload))
-        except Exception:
-            disconnect_ws(user_id)
+async def broadcast_to_conversation(conversation_id: int, sender_id: int, base_payload: dict):
+    """
+    Diffuse le message à tous les membres connectés à cette conversation spécifique.
+    Calcule dynamiquement le champ 'is_echo'.
+    """
+    if conversation_id in active_connections:
+        targets = list(active_connections[conversation_id].items())
+        for user_id, ws in targets:
+            payload = {**base_payload, "is_echo": (user_id == sender_id)}
+            try:
+                await ws.send_text(json.dumps(payload))
+            except Exception:
+                disconnect_ws(conversation_id, user_id)
 
 
 def save_message(conversation_id: int, sender_id: int, content: str) -> Message:
@@ -181,9 +182,24 @@ class UserCreate(BaseModel):
     display_name: Optional[str] = None
 
 
+class UserUpdate(BaseModel):
+    display_name: Optional[str] = None
+    password: Optional[str] = None
+
+
 class LoginRequest(BaseModel):
     username: str
     password: str
+
+
+class ConversationCreate(BaseModel):
+    name:        str
+    description: Optional[str] = ""
+    created_by:  int
+
+
+class AddUserRequest(BaseModel):
+    user_id: int
 
 
 # Routes utilisateurs
@@ -228,78 +244,146 @@ def get_user(user_id: int, db: Session = Depends(get_db)):
     return {"id": u.id, "username": u.username, "display_name": u.display_name}
 
 
-# Routes conversations
+@app.put("/users/{user_id}", summary="Mettre à jour le profil")
+def update_profile(user_id: int, request: UserUpdate, db: Session = Depends(get_db)):
+    # 1. Chercher l'utilisateur dans la base de données
+    user = db.query(User).filter(User.id == user_id).first()
+    
+    if not user:
+        raise HTTPException(status_code=404, detail="Utilisateur introuvable")
+    
+    # 2. Mettre à jour les champs s'ils sont fournis
+    if request.display_name:
+        user.display_name = request.display_name
+        
+    if request.password:
+        # Note : Dans une vraie app, on devrait hacher le mot de passe ici
+        user.password = request.password
+        
+    # 3. Sauvegarder les changements
+    try:
+        db.commit()
+        db.refresh(user)
+        return {
+            "user_id": user.id, 
+            "display_name": user.display_name,
+            "message": "Profil mis à jour avec succès"
+        }
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Erreur lors de la mise à jour")
+
+
+# Routes conversations (Groupes)
 
 @app.get("/conversations/{user_id}", summary="Liste des conversations d'un utilisateur")
 def list_conversations(user_id: int, db: Session = Depends(get_db)):
     convs = (
         db.query(Conversation)
-        .filter(or_(Conversation.user1_id == user_id, Conversation.user2_id == user_id))
+        .join(UserConversation, UserConversation.conversation_id == Conversation.id)
+        .filter(UserConversation.user_id == user_id)
         .order_by(Conversation.last_message_at.desc())
         .all()
     )
+    
     result = []
     for c in convs:
-        other = c.user2 if c.user1_id == user_id else c.user1
         last_msg = c.messages[-1] if c.messages else None
         result.append({
             "conversation_id": c.id,
-            "other_user_id":   other.id,
-            "other_username":  other.username,
-            "other_display":   other.display_name,
+            "name":            c.name,
+            "description":     c.description,
+            "created_by":      c.created_by,
             "last_message":    last_msg.content if last_msg else None,
             "last_message_at": utc_iso(c.last_message_at),
         })
     return result
 
 
-@app.post("/conversations", summary="Créer ou récupérer une conversation")
-def start_conversation(user_a: int, user_b: int, db: Session = Depends(get_db)):
-    conv = get_or_create_conversation(db, user_a, user_b)
-    return {"conversation_id": conv.id}
+@app.post("/conversations", summary="Créer une conversation de groupe")
+def create_conversation(payload: ConversationCreate, db: Session = Depends(get_db)):
+    creator = db.query(User).filter(User.id == payload.created_by).first()
+    if not creator:
+        raise HTTPException(status_code=404, detail="Créateur introuvable")
+        
+    new_conv = Conversation(
+        name=payload.name,
+        description=payload.description,
+        created_by=payload.created_by
+    )
+    db.add(new_conv)
+    db.commit()
+    db.refresh(new_conv)
+
+    membership = UserConversation(user_id=payload.created_by, conversation_id=new_conv.id)
+    db.add(membership)
+    db.commit()
+
+    return {
+        "conversation_id": new_conv.id,
+        "name":            new_conv.name,
+        "description":     new_conv.description,
+        "created_by":      new_conv.created_by,
+        "last_message":    None,
+        "last_message_at": utc_iso(new_conv.last_message_at)
+    }
+
+
+@app.post("/conversations/{conversation_id}/users", summary="Inviter / Ajouter un membre au groupe")
+def add_user_to_conversation(conversation_id: int, payload: AddUserRequest, db: Session = Depends(get_db)):
+    conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation introuvable")
+
+    user = db.query(User).filter(User.id == payload.user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Utilisateur introuvable")
+
+    already_in = db.query(UserConversation).filter(
+        UserConversation.conversation_id == conversation_id,
+        UserConversation.user_id == payload.user_id
+    ).first()
+    
+    if already_in:
+        return {"message": "L'utilisateur est déjà membre de cette conversation"}
+
+    new_membership = UserConversation(user_id=payload.user_id, conversation_id=conversation_id)
+    db.add(new_membership)
+    db.commit()
+
+    return {"message": f"Utilisateur {user.display_name} ajouté avec succès au groupe"}
 
 
 # Routes messages
 
-@app.get("/messages/{conversation_id}", summary="Historique d'une conversation")
+@app.get("/messages/{conversation_id}", summary="Historique d'une conversation de groupe")
 def get_messages(conversation_id: int, db: Session = Depends(get_db)):
     conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation introuvable")
     return [
         {
-            "id":             m.id,
-            "sender_id":      m.sender_id,
-            "sender_display": m.sender.display_name,
-            "content":        m.content,
-            "timestamp":      utc_iso(m.timestamp),   # ← toujours "Z"
+            "id":              m.id,
+            "conversation_id": conversation_id,
+            "sender_id":       m.sender_id,
+            "sender_display":  m.sender.display_name if m.sender else "Inconnu",
+            "content":         m.content,
+            "timestamp":       utc_iso(m.timestamp),
         }
         for m in conv.messages
     ]
 
 
 # ---------------------------------------------------------------------------
-# WebSocket — /chat/{user_id}/{receiver_id}
+# WebSocket — /ws/chat/{conversation_id}/{user_id}
 # ---------------------------------------------------------------------------
 
-@app.websocket("/chat/{user_id}/{receiver_id}")
-async def websocket_endpoint(websocket: WebSocket, user_id: int, receiver_id: int):
+@app.websocket("/ws/chat/{conversation_id}/{user_id}")
+async def websocket_endpoint(websocket: WebSocket, conversation_id: int, user_id: int):
     """
-    Connexion WebSocket pour le chat temps réel.
-
-    Protocole côté client :
-      • Envoyer  : JSON { content: string, client_msg_id: string }
-      • Recevoir : JSON { ...champs message..., is_echo: bool }
-        - is_echo=false → nouveau message entrant d'un autre utilisateur → append
-        - is_echo=true  → confirmation de son propre envoi → remplacer le message
-                          optimiste identifié par client_msg_id, NE PAS append
+    Connexion WebSocket pour le chat de groupe en temps réel.
     """
-    await connect_ws(websocket, user_id)
-
-    db = SessionLocal()
-    conv = get_or_create_conversation(db, user_id, receiver_id)
-    conv_id = conv.id
-    db.close()
+    await connect_ws(websocket, conversation_id, user_id)
 
     try:
         while True:
@@ -308,7 +392,7 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int, receiver_id: in
             try:
                 data = json.loads(text)
                 content = data.get("content", "")
-                client_msg_id = data.get("client_msg_id")   # ID temporaire côté client
+                client_msg_id = data.get("client_msg_id")
             except Exception:
                 content = text
                 client_msg_id = None
@@ -316,42 +400,31 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int, receiver_id: in
             if not content:
                 continue
 
-            # Persist
-            msg = save_message(conv_id, user_id, content)
+            # Enregistrement en BDD
+            msg = save_message(conversation_id, user_id, content)
 
+            # Récupération des informations de l'expéditeur
             db2 = SessionLocal()
             sender = db2.query(User).filter(User.id == user_id).first()
-            sender_display = sender.display_name if sender else None
+            sender_display = sender.display_name if sender else "Inconnu"
             db2.close()
 
+            # Préparation du payload de réponse unifié
             base_payload = {
-                "id":               msg.id,
-                "conversation_id":  conv_id,
-                "sender_id":        user_id,
-                "sender_display":   sender_display,
-                "content":          content,
-                "timestamp":        utc_iso(msg.timestamp),   # ← "Z" garanti
-                "client_msg_id":    client_msg_id,
+                "id":              msg.id,
+                "conversation_id": conversation_id,
+                "sender_id":       user_id,
+                "sender_display":  sender_display,
+                "content":         content,
+                "timestamp":       utc_iso(msg.timestamp),
+                "client_msg_id":   client_msg_id,
             }
 
-            # ----------------------------------------------------------------
-            # Destinataire  → is_echo=False  → le client fait un append normal
-            # ----------------------------------------------------------------
-            await send_to(receiver_id, {**base_payload, "is_echo": False})
-
-            # ----------------------------------------------------------------
-            # Expéditeur    → is_echo=True   → le client REMPLACE son message
-            #                 optimiste (via client_msg_id), sans en ajouter un.
-            #
-            # Pourquoi ne pas simplement ne rien envoyer à l'expéditeur ?
-            # Parce que le timestamp serveur (UTC) doit remplacer l'heure locale
-            # affichée provisoirement, et le msg.id serveur doit être connu
-            # pour d'éventuelles suppressions / réactions futures.
-            # ----------------------------------------------------------------
-            await send_to(user_id, {**base_payload, "is_echo": True})
+            # Diffusion (Broadcast) à tous les membres connectés à cette conversation
+            await broadcast_to_conversation(conversation_id, sender_id=user_id, base_payload=base_payload)
 
     except WebSocketDisconnect:
-        disconnect_ws(user_id)
+        disconnect_ws(conversation_id, user_id)
 
 
 # ---------------------------------------------------------------------------

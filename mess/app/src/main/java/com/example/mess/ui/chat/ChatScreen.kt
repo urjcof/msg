@@ -27,13 +27,13 @@ import com.example.mess.data.prefs.PreferencesManager
 import java.time.LocalDateTime
 import java.time.Duration
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     conversationId: Int,
-    otherUserId: Int,
-    otherDisplayName: String,
+    groupName: String,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -43,7 +43,7 @@ fun ChatScreen(
     val viewModel: ChatViewModel = viewModel(
         factory = object : ViewModelProvider.Factory {
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return ChatViewModel(conversationId, otherUserId, prefs) as T
+                return ChatViewModel(conversationId, prefs) as T
             }
         }
     )
@@ -52,19 +52,17 @@ fun ChatScreen(
     var textState by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    // On détecte la hauteur du clavier
     val isKeyboardVisible = WindowInsets.ime.asPaddingValues().calculateBottomPadding() > 0.dp
 
-    // Scroll automatique quand un nouveau message arrive
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
     }
 
-    // Scroll automatique quand le clavier apparaît
     LaunchedEffect(isKeyboardVisible) {
         if (isKeyboardVisible && messages.isNotEmpty()) {
+            delay(100)
             listState.animateScrollToItem(messages.size - 1)
         }
     }
@@ -73,7 +71,16 @@ fun ChatScreen(
         modifier = Modifier.fillMaxSize(),
         topBar = {
             TopAppBar(
-                title = { Text(otherDisplayName) },
+                title = {
+                    Column {
+                        Text(groupName)
+                        Text(
+                            text = "ID : $conversationId",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.Default.ArrowBack, contentDescription = "Back")
@@ -88,7 +95,7 @@ fun ChatScreen(
                         .padding(8.dp)
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .imePadding(), // Pousse la barre de texte au dessus du clavier
+                        .imePadding(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TextField(
@@ -114,8 +121,6 @@ fun ChatScreen(
             }
         }
     ) { padding ->
-        // LazyColumn s'adapte au "padding" fourni par Scaffold, 
-        // et Scaffold réagit au clavier grâce à adjustResize dans le Manifest
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -174,6 +179,14 @@ fun MessageBubble(
             .padding(vertical = if (isFirstInGroup) 4.dp else 1.dp),
         horizontalAlignment = if (isMe) Alignment.End else Alignment.Start
     ) {
+        if (!isMe && isFirstInGroup) {
+            Text(
+                text = message.senderDisplay ?: "Utilisateur",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(start = 8.dp, bottom = 2.dp)
+            )
+        }
         Box(
             modifier = Modifier
                 .clip(

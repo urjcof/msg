@@ -2,6 +2,7 @@ package com.example.mess.ui.chat
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.mess.data.api.AddUserRequest
 import com.example.mess.data.api.Message
 import com.example.mess.data.api.RetrofitClient
 import com.example.mess.data.websocket.ChatWebSocket
@@ -11,12 +12,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.time.Instant
-import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 class ChatViewModel(
     private val conversationId: Int,
-    private val otherUserId: Int,
     private val preferencesManager: PreferencesManager
 ) : ViewModel() {
 
@@ -24,11 +23,10 @@ class ChatViewModel(
     val messages: StateFlow<List<Message>> = _messages
 
     private var chatWebSocket: ChatWebSocket? = null
-    private var currentUserId: Int = -1
+    private val currentUserId = preferencesManager.getUserId()
     private val gson = Gson()
 
     init {
-        currentUserId = preferencesManager.getUserId()
         loadMessages()
         connectWebSocket()
     }
@@ -46,12 +44,11 @@ class ChatViewModel(
 
     private fun connectWebSocket() {
         chatWebSocket = ChatWebSocket(
+            conversationId = conversationId,
             userId = currentUserId,
-            receiverId = otherUserId,
             onMessageReceived = { chatMsg ->
                 if (chatMsg.conversationId == conversationId) {
                     if (chatMsg.isEcho && chatMsg.clientMsgId != null) {
-                        // C'est une confirmation (écho) : on met à jour le message existant
                         _messages.value = _messages.value.map { msg ->
                             if (msg.clientMsgId == chatMsg.clientMsgId) {
                                 msg.copy(id = chatMsg.id, timestamp = chatMsg.timestamp)
@@ -60,45 +57,56 @@ class ChatViewModel(
                             }
                         }
                     } else if (!chatMsg.isEcho) {
-                        // C'est un nouveau message entrant du destinataire
                         val newMessage = Message(
                             id = chatMsg.id,
                             senderId = chatMsg.senderId,
                             content = chatMsg.content,
-                            timestamp = chatMsg.timestamp
+                            timestamp = chatMsg.timestamp,
+                            senderDisplay = chatMsg.senderDisplay
                         )
                         _messages.value = _messages.value + newMessage
                     }
                 }
             },
-            onError = {
-                it.printStackTrace()
-            }
+            onError = { it.printStackTrace() }
         )
         chatWebSocket?.connect()
     }
 
     fun sendMessage(content: String) {
         if (content.isBlank()) return
-
         val clientMsgId = UUID.randomUUID().toString()
-        
-        // Créer l'objet JSON à envoyer au serveur
-        val payload = mapOf(
-            "content" to content,
-            "client_msg_id" to clientMsgId
-        )
+        val payload = mapOf("content" to content, "client_msg_id" to clientMsgId)
         chatWebSocket?.sendMessage(gson.toJson(payload))
         
-        // Mise à jour optimiste immédiate
         val optimisticMessage = Message(
-            id = -1, // ID temporaire
+            id = -1,
             senderId = currentUserId,
-            content+ = content,
-            timestamp = Instant.now().toString(), // Heure locale provisoire
+            content = content,
+            timestamp = Instant.now().toString(),
             clientMsgId = clientMsgId
         )
         _messages.value = _messages.value + optimisticMessage
+    }
+
+    fun inviteUser(username: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val allUsers = RetrofitClient.instance.getUsers()
+                val targetUser = allUsers.find { it.username == username.trim() }
+                if (targetUser != null) {
+                    RetrofitClient.instance.addUserToConversation(
+                        conversationId,
+                        AddUserRequest(targetUser.id)
+                    )
+                    onSuccess()
+                } else {
+                    onError("Utilisateur introuvable")
+                }
+            } catch (e: Exception) {
+                onError("Erreur réseau")
+            }
+        }
     }
 
     override fun onCleared() {

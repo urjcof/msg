@@ -3,6 +3,7 @@ package com.example.mess.ui.conversations
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.mess.data.api.Conversation
+import com.example.mess.data.api.ConversationCreateRequest
 import com.example.mess.data.api.RetrofitClient
 import com.example.mess.data.api.User
 import com.example.mess.data.prefs.PreferencesManager
@@ -37,7 +38,6 @@ class ConversationListViewModel(private val preferencesManager: PreferencesManag
                     val conversations = RetrofitClient.instance.getConversations(userId)
                     _uiState.value = ConversationUiState.Success(conversations)
                     
-                    // Pre-fetch users for "New Conversation" dialog
                     _users.value = RetrofitClient.instance.getUsers().filter { it.id != userId }
                 } else {
                     _uiState.value = ConversationUiState.Error("User session lost")
@@ -48,13 +48,15 @@ class ConversationListViewModel(private val preferencesManager: PreferencesManag
         }
     }
 
-    fun createConversation(otherUser: User, onCreated: (Int) -> Unit) {
+    fun createGroup(name: String, onCreated: (Int, String) -> Unit) {
         viewModelScope.launch {
             try {
                 val userId = preferencesManager.getUserId()
                 if (userId != -1) {
-                    val response = RetrofitClient.instance.createConversation(userId, otherUser.id)
-                    onCreated(response.conversationId)
+                    val response = RetrofitClient.instance.createConversation(
+                        ConversationCreateRequest(name = name, createdBy = userId)
+                    )
+                    onCreated(response.conversationId, name)
                 }
             } catch (e: Exception) {
                 // Handle error
